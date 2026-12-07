@@ -68,7 +68,7 @@ Paraphrase: What is the area of a rectangle whose length is 8 cm and whose width
 Problem: Sam has 6 marbles and Lee has 4 marbles. How many marbles do they have in total?
 Paraphrase: Sam has 6 marbles, while Lee has 4 marbles. How many marbles do they have in total?
 
-Now paraphrase the given problem using the technique whose number I give you. Very important: the paraphrase must mean EXACTLY the same as the original problem. Do not add, remove or change any information. Every number, unit, name, quantity and condition must stay exactly the same, and the paraphrase must ask for exactly the same thing, in the same unit. Only the wording may change, as the technique says. Do not solve the problem. Do not explain anything. Output only the paraphrased problem.{note}
+Now paraphrase the given problem using the technique whose number I give you. Very important: the paraphrase must mean EXACTLY the same as the original problem. Do not add, remove or change any information. Every number, unit, name, quantity and condition must stay exactly the same, and the paraphrase must ask for exactly the same thing, in the same unit. Keep the logic exactly as it is: negations, quantifiers (all, some, only, no), conditions (if, unless), and cause and effect must not change, and nothing may be added that is not in the original. Only the wording may change, as the technique says. Do not solve the problem. Do not explain anything. Output only the paraphrased problem.{note}
 
 Technique Number: {method}
 Problem: {problem}
@@ -81,6 +81,19 @@ OPT = re.compile(r"\n\s*\(?A[.)]\s")  # start of the answer options of a multipl
 def numbers(t):
     """The numbers of a text as written, without thousands separators ("1,000" -> "1000")."""
     return [n.replace(",", "") for n in NUM.findall(t)]
+
+
+def detect_prefix(questions, fallback=PREFIX):
+    """The fixed instruction at the start of every question: the longest common start (by words), cut after its last full sentence."""
+    if len(questions) < 5:
+        return fallback
+    toks = [q.split() for q in questions]
+    n = 0
+    while all(len(t) > n for t in toks) and len({t[n] for t in toks}) == 1:
+        n += 1
+    common = " ".join(toks[0][:n])
+    m = re.match(r"^(.*[.!?])(?:\s|$)", common, re.S)
+    return m.group(1) if m else ""
 
 
 def split_question(q, prefix):
@@ -172,7 +185,7 @@ def paraphrase(vlm, body, techniques=(1, 2, 3), tries=2, max_new_tokens=300):
         got = None
         for t in range(tries):
             note = "" if t == 0 else "\nIMPORTANT: the paraphrase must contain exactly these numbers: " + ", ".join(numbers(body)) + "."
-            p = tidy(vlm.generate(image=None, text=PARAPHRASE_PROMPT.format(method=m, problem=body, note=note), max_new_tokens=max_new_tokens))
+            p = tidy(vlm.generate(image=None, text=PARAPHRASE_PROMPT.format(method=m, problem=body, note=note), max_new_tokens=max(max_new_tokens, len(body) // 2 + 50)))  # long passages need more tokens
             if valid(body, p) and all(" ".join(p.split()) != " ".join(k["text"].split()) for k in out):
                 got = {"technique": m, "text": p}
                 break
@@ -246,7 +259,7 @@ def main():
     ap.add_argument("--model", default="qwen")
     ap.add_argument("--task", nargs="+", required=True)
     ap.add_argument("--techniques", default="1,2,3", help="paraphrasing techniques, one paraphrase each: 1 synonyms, 2 word forms, 3 sentence structure, 4 conjunctions")
-    ap.add_argument("--prefix", default=PREFIX, help="fixed instruction sentence, kept as it is ('' = none)")
+    ap.add_argument("--prefix", default="auto", help="fixed instruction sentence, kept as it is: 'auto' = found from the questions of the task, '' = none")
     ap.add_argument("--max_new_tokens", type=int, default=100, help="answers (same as the TTC runs)")
     ap.add_argument("--para_tokens", type=int, default=300, help="max tokens of one paraphrase")
     ap.add_argument("--start", type=int, default=0)
@@ -271,7 +284,10 @@ def main():
         out_dir = os.path.join(a.out_root, f"cog_anchor_{a.model}", task)
         if vlm is not None:
             os.makedirs(out_dir, exist_ok=True)
-            items = load_task(a.data_root, task)[a.start:]
+            items = load_task(a.data_root, task)
+            prefix = detect_prefix([it["question"] for it in items]) if a.prefix == "auto" else a.prefix
+            print(f"[{task}] fixed instruction (not paraphrased): {prefix!r}")
+            items = items[a.start:]
             if a.limit:
                 items = items[:a.limit]
             print(f"[{task}] {len(items)} items -> {out_dir}")
@@ -279,7 +295,7 @@ def main():
                 path = os.path.join(out_dir, f"{item['id']}.json")
                 if os.path.exists(path):
                     continue
-                rec = process(vlm, item, a.techniques, a.prefix, a.max_new_tokens, a.para_tokens)
+                rec = process(vlm, item, a.techniques, prefix, a.max_new_tokens, a.para_tokens)
                 with open(path, "w", encoding="utf-8") as fh:
                     json.dump(rec, fh, indent=1, ensure_ascii=False)  # written last = "done"
                 print(f"  {item['id']}: {len(rec['paraphrases'])} paraphrases  short answers {rec['short']}  "
